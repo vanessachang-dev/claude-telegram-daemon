@@ -1,0 +1,7 @@
+.env
+sessions.json
+access.json
+__pycache__/
+*.pyc
+*.plist
+logs/
