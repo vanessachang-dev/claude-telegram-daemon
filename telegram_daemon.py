@@ -16,8 +16,12 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shutil
 import subprocess
+import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -38,10 +42,27 @@ load_dotenv(DAEMON_DIR / ".env")  # load before any os.environ reads below
 
 SESSIONS_FILE = DAEMON_DIR / "sessions.json"
 LOG_FILE = DAEMON_DIR / "logs" / "telegram_daemon.log"
+# Photos the user sends from Telegram get saved here for Claude to read. Swept
+# after 7 days on daemon startup; a chat's folder is also wiped on /reset so
+# stale paths don't linger in Claude's session history.
+INBOX_DIR = DAEMON_DIR / "inbox"
 
 CLAUDE_BIN = Path.home() / ".local" / "bin" / "claude"
 CLAUDE_TIMEOUT_SEC = 300
 TELEGRAM_MAX_MSG_LEN = 4096
+INBOX_MAX_AGE_DAYS = 7
+
+# File extensions Telegram can render inline via reply_photo. Everything else
+# gets sent via reply_document (raw file, downloads to device). .heic is
+# iPhone's default photo format but Telegram can't preview it, so it goes as
+# a document. .svg likewise — not a supported photo format.
+PHOTO_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+# Marker Claude uses in replies to ship a file from the user's Mac to their
+# Telegram. Format: one `📎 SEND: <absolute path>` per line. Daemon strips
+# these lines from the text and sends each file; bad paths stay in the reply
+# so failures are visible instead of silent.
+ATTACH_RE = re.compile(r"^📎 SEND:\s*(.+)$", re.MULTILINE)
 
 # Telegram user ID for the bot owner — unauthorized-access notifications
 # get sent here. Set via OWNER_CHAT_ID in your .env file.
@@ -51,13 +72,25 @@ OWNER_CHAT_ID = int(os.environ.get("OWNER_CHAT_ID", "0"))
 # Appended to Claude's system prompt on every message — teaches Claude it's
 # replying over Telegram on a phone, not in a terminal. Keeps replies short,
 # conversational, and free of markdown that Telegram won't render nicely.
+# Also teaches Claude how to handle photo attachments (incoming) and ship
+# files back (outgoing) via the `📎 SEND:` marker.
 TELEGRAM_SYSTEM_PROMPT = (
     "You are replying to a message over Telegram on the user's phone, not in a terminal. "
     "Keep replies short — usually 2-4 sentences. Lead with the answer. "
     "No markdown tables, no code fences unless the user explicitly asks for code. "
     "No trailing summaries or recaps. Match the user's energy: direct, casual. "
     "If a reply would need to be long, ask if they want the "
-    "full version instead of dumping it."
+    "full version instead of dumping it.\n\n"
+    "ATTACHMENTS: To send the user a file from their Mac (image, PDF, "
+    "markdown, anything), include a line '📎 SEND: <absolute path>' on its "
+    "own line in your reply. One line per file. The daemon strips those "
+    "lines and ships the files to their Telegram. Only use this when the "
+    "user asks for a file — don't proactively attach things. Use absolute "
+    "paths and confirm the file exists via Read or Glob before including "
+    "the marker.\n\n"
+    "When the user sends you a photo, the daemon saves it to disk and "
+    "includes the path in their message as '[User attached an image at: "
+    "<path>]'. Use your Read tool on that path to actually see the image."
 )
 
 
@@ -76,9 +109,14 @@ logging.basicConfig(
 )
 log = logging.getLogger("telegram-daemon")
 
-# httpx and telegram are chatty — quiet them down so our logs stay readable
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("telegram").setLevel(logging.WARNING)
+# httpx and telegram are chatty on transient network flaps (DNS hiccups,
+# sleep/wake, WiFi reconnects). Bumped to ERROR so those don't drown real
+# issues in the log. The telegram library self-recovers from NetworkError,
+# so collapsing the noise is safe.
+logging.getLogger("httpx").setLevel(logging.ERROR)
+logging.getLogger("telegram").setLevel(logging.ERROR)
+logging.getLogger("telegram.ext._application").setLevel(logging.ERROR)
+logging.getLogger("telegram.request").setLevel(logging.ERROR)
 
 
 # ─────────────────────────── concurrency ───────────────────────────
@@ -140,6 +178,55 @@ async def set_session_id(chat_id: int, session_id: str) -> None:
         sessions = load_sessions()
         sessions[str(chat_id)] = session_id
         save_sessions(sessions)
+
+
+# ─────────────────────────── attachments ───────────────────────────
+
+def send_method_for(path: Path) -> str:
+    """Return 'photo' if Telegram can render it inline, else 'document'."""
+    return "photo" if path.suffix.lower() in PHOTO_EXTS else "document"
+
+
+def parse_outgoing_attachments(reply: str) -> tuple[str, list[Path]]:
+    """
+    Extract `📎 SEND: <path>` markers from Claude's reply.
+
+    Returns (cleaned_text, paths). Markers pointing to existing files are
+    removed from the text and their paths queued for sending. Markers
+    pointing to missing files are LEFT IN the reply so the user can see
+    the failure instead of wondering what happened.
+    """
+    paths: list[Path] = []
+
+    def handle_marker(match: re.Match) -> str:
+        path = Path(match.group(1).strip()).expanduser()
+        if path.exists() and path.is_file():
+            paths.append(path)
+            return ""  # strip this line from the reply
+        log.warning(f"SEND marker points to missing file: {path}")
+        return match.group(0)  # keep it visible so the user sees the failure
+
+    cleaned = ATTACH_RE.sub(handle_marker, reply)
+    # Collapse blank-line gaps left behind by removed markers.
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, paths
+
+
+def cleanup_old_inbox_files(max_age_days: int = INBOX_MAX_AGE_DAYS) -> None:
+    """Sweep inbox files older than max_age_days. Runs at daemon startup."""
+    if not INBOX_DIR.exists():
+        return
+    cutoff = time.time() - (max_age_days * 86400)
+    deleted = 0
+    for chat_dir in INBOX_DIR.iterdir():
+        if not chat_dir.is_dir():
+            continue
+        for file in chat_dir.iterdir():
+            if file.is_file() and file.stat().st_mtime < cutoff:
+                file.unlink()
+                deleted += 1
+    if deleted:
+        log.info(f"inbox cleanup: deleted {deleted} file(s) older than {max_age_days}d")
 
 
 # ─────────────────────────── headless Claude ───────────────────────────
@@ -221,12 +308,30 @@ async def ask_claude(message: str, chat_id: int) -> str:
 
 # ─────────────────────────── Telegram handlers ───────────────────────────
 
-async def send_chunked(update: Update, text: str) -> None:
+async def send_chunked_text(update: Update, text: str) -> None:
     """Telegram caps messages at 4096 chars — split longer replies across messages."""
-    if not update.message:
+    if not update.message or not text:
         return
     for i in range(0, len(text), TELEGRAM_MAX_MSG_LEN):
         await update.message.reply_text(text[i : i + TELEGRAM_MAX_MSG_LEN])
+
+
+async def send_reply(update: Update, text: str, attachments: list[Path]) -> None:
+    """Send the text reply (if any) followed by any files Claude asked to ship."""
+    if not update.message:
+        return
+
+    await send_chunked_text(update, text)
+
+    for path in attachments:
+        try:
+            if send_method_for(path) == "photo":
+                await update.message.reply_photo(photo=path)
+            else:
+                await update.message.reply_document(document=path, filename=path.name)
+        except Exception:
+            log.exception(f"failed to send attachment {path}")
+            await update.message.reply_text(f"⚠️ Couldn't send {path.name}")
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -249,11 +354,72 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async with get_chat_lock(chat_id):
         try:
             reply = await ask_claude(msg.text, chat_id)
-            await send_chunked(update, reply)
-            log.info(f"→ chat {chat_id}: sent {len(reply)} chars")
+            text, attachments = parse_outgoing_attachments(reply)
+            await send_reply(update, text, attachments)
+            log.info(
+                f"→ chat {chat_id}: sent {len(text)} chars, {len(attachments)} attachment(s)"
+            )
         except Exception:
             log.exception(f"chat {chat_id}: unhandled error in on_message")
             await msg.reply_text("💥 Daemon error. Check the logs.")
+
+
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Photo handler: download to inbox → pass path to Claude → reply."""
+    msg = update.message
+    if not msg or not msg.photo or not msg.from_user:
+        return
+
+    chat_id = msg.chat.id
+    sender_id = msg.from_user.id
+    username = msg.from_user.username or "unknown"
+    caption = (msg.caption or "").strip()
+
+    log.info(
+        f"← chat {chat_id} from @{username} ({sender_id}): [photo] "
+        f"caption={caption[:60]!r}"
+    )
+
+    if not is_allowed(sender_id, load_access()):
+        await handle_unauthorized(update, sender_id, chat_id, username)
+        return
+
+    async with get_chat_lock(chat_id):
+        try:
+            # msg.photo is a list of PhotoSize at different resolutions — the
+            # last element is the largest, which is what we want Claude to see.
+            photo = msg.photo[-1]
+            file = await photo.get_file()
+
+            chat_inbox = INBOX_DIR / str(chat_id)
+            chat_inbox.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            local_path = chat_inbox / f"{timestamp}.jpg"
+            await file.download_to_drive(str(local_path))
+
+            # Prompt shape: if the user included a caption, treat it as the
+            # message (with the image as context). If not, tell Claude to
+            # infer from recent conversation or ask what to do with it.
+            if caption:
+                prompt = f"[User attached an image at: {local_path}]\n\n{caption}"
+            else:
+                prompt = (
+                    f"[User attached an image at: {local_path} with no caption. "
+                    f"If the recent conversation makes their intent clear, act "
+                    f"on that. Otherwise, briefly ask what they'd like you to "
+                    f"do with it — keep it short and friendly.]"
+                )
+
+            reply = await ask_claude(prompt, chat_id)
+            text, attachments = parse_outgoing_attachments(reply)
+            await send_reply(update, text, attachments)
+            log.info(
+                f"→ chat {chat_id}: sent {len(text)} chars, "
+                f"{len(attachments)} attachment(s)"
+            )
+        except Exception:
+            log.exception(f"chat {chat_id}: unhandled error in on_photo")
+            await msg.reply_text("💥 Photo handling error. Check the logs.")
 
 
 async def on_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -281,6 +447,14 @@ async def reset_session(update: Update, chat_id: int) -> None:
 
     log.info(f"chat {chat_id}: session reset (had_session={had_session})")
 
+    # Images belong to the conversation they were shared in. Wiping the session
+    # also wipes the chat's inbox so stale paths don't linger in Claude's
+    # future context (and so old screenshots don't sit on disk forever).
+    chat_inbox = INBOX_DIR / str(chat_id)
+    if chat_inbox.exists():
+        shutil.rmtree(chat_inbox)
+        log.info(f"chat {chat_id}: inbox folder cleared")
+
     if not update.message:
         return
 
@@ -306,7 +480,15 @@ async def handle_unauthorized(
     if not update.message:
         return
 
-    msg_text = update.message.text or "(no text)"
+    # Payload might be text, a photo (with or without caption), or something
+    # else — build a readable summary for the notification either way.
+    if update.message.text:
+        msg_text = update.message.text
+    elif update.message.photo:
+        caption = update.message.caption or ""
+        msg_text = f"[photo] {caption}".strip()
+    else:
+        msg_text = "(non-text message)"
 
     # Log it loudly so it also shows up in daemon logs during debugging
     log.warning(
@@ -343,6 +525,9 @@ def main() -> None:
         log.error("TELEGRAM_BOT_TOKEN not set. Copy .env.example to .env and fill it in.")
         raise SystemExit(1)
 
+    # Sweep stale inbox files (>7 days) before we start accepting new ones.
+    cleanup_old_inbox_files()
+
     log.info("telegram-daemon starting — long-polling")
 
     # Force HTTP/1.1 — python-telegram-bot v22 uses HTTP/2 by default, which
@@ -353,6 +538,7 @@ def main() -> None:
     app = Application.builder().token(token).request(request).build()
     app.add_handler(CommandHandler("reset", on_reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
 
     # run_polling manages the long-poll loop, offset tracking, and graceful shutdown
     app.run_polling(

@@ -13,6 +13,7 @@ A background service (launchd daemon) that:
 - Passes each message to Claude Code in headless mode (runs Claude as a background command, no terminal window needed)
 - Sends the reply back to Telegram
 - Keeps running even when Claude Code is closed
+- Supports **photo attachments both ways**: photos the user sends are saved to `inbox/` and read by Claude; Claude can ship files back by including `📎 SEND: <abs-path>` in its reply (images → inline photos, other file types → documents)
 
 ---
 
@@ -78,6 +79,13 @@ Watch the log live if needed:
 ```bash
 tail -f logs/telegram_daemon.log
 ```
+
+**Step 6 — Tell the user about photo/attachment support**
+
+Briefly let them know:
+- They can send photos to the bot (with or without a caption) — Claude will actually see and respond to the image.
+- They can ask Claude to send them any file from their Mac ("send me the PDF on my desktop", "grab that screenshot"). Images arrive inline; other files arrive as downloadable documents.
+- Photos they send are stored in `inbox/` and auto-deleted after 7 days or on `/reset`. Don't use it as long-term storage.
 
 ---
 

@@ -35,6 +35,8 @@ Telegram Bot API  <--long-poll-->  this daemon  --spawns-->  claude -p "<msg>"
 - Sessions are persisted to `sessions.json` so conversations resume across daemon restarts
 - Access is gated by an allowlist in `access.json` — unauthorized senders get no reply (bot appears offline to them), and you get a DM notification
 - Messages within a single chat are serialized; different chats run in parallel
+- Photos you send are saved to `inbox/<chat_id>/` and passed to Claude by path, so Claude can actually read them. Files are swept after 7 days (or on `/reset`).
+- Claude can ship files back by including `📎 SEND: <absolute path>` on a line in its reply — images inline as photos, everything else as documents.
 
 ## Setup
 
@@ -100,7 +102,28 @@ The daemon starts immediately and will restart automatically on login. Check `lo
 
 | Command | What it does |
 |---------|-------------|
-| `/reset` | Clears the Claude session for your chat — starts a fresh conversation |
+| `/reset` | Clears the Claude session for your chat — starts a fresh conversation *and* wipes any photos you sent in it |
+
+## Photos and attachments
+
+**Sending photos to Claude.** Drop a photo into the chat — with or without a caption. The daemon downloads it to `inbox/<chat_id>/<timestamp>.jpg`, passes the path to Claude in its prompt, and Claude uses its `Read` tool to actually see the image.
+
+- **With a caption**, the caption becomes the message ("what's wrong with this layout?") and the image is context.
+- **Without a caption**, Claude either infers your intent from the recent conversation or asks what you want done with it.
+
+**Asking Claude to send you a file.** Ask for any file that exists on your Mac — "send me the PDF from my Desktop," "grab the markdown file I was editing," "send me that screenshot from yesterday." Claude finds the file, includes a `📎 SEND: <absolute path>` line in its reply, and the daemon ships the file to your Telegram.
+
+- **Images** (`.png .jpg .jpeg .gif .webp`) arrive as inline photos you can preview on your phone.
+- **Everything else** (`.pdf .md .txt .heic .svg .zip` …) arrives as documents you can download.
+
+**Privacy & cleanup.** Photos you send accumulate in `inbox/<chat_id>/`. To keep them from sitting on disk forever, the daemon:
+
+- Sweeps files older than 7 days on every startup
+- Wipes the whole `inbox/<chat_id>/` folder when you `/reset` that chat
+
+So photos live roughly as long as the conversation they're part of. If you need to keep something permanently, save it to your camera roll or a proper folder — don't rely on the inbox.
+
+**Only images are supported incoming.** If you send a video, voice note, sticker, or other media type, the daemon silently drops it (the bot appears to ignore you). Support for more types is a future feature, not a current one.
 
 ## Good to know
 
