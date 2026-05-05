@@ -135,6 +135,71 @@ So photos live roughly as long as the conversation they're part of. If you need 
 
 **One machine at a time.** The daemon must run on the same machine where Claude Code is installed — it can't reach another computer's files or tools. Running the daemon on two machines simultaneously causes conflicts (Telegram only allows one long-poll client per bot token). If you migrate to a new machine, unload the daemon on the old one first.
 
+## Advanced: wiring in persistent memory
+
+Out of the box, the daemon is mostly **stateless beyond the current chat.** Each Telegram thread has its own resumable Claude session (that's what `sessions.json` tracks), so Claude remembers what you said five messages ago. But the bot doesn't know anything about *you* — your projects, your notes, your preferences — unless you say so in the chat.
+
+If you want Claude to show up with context about your life and work, there are two levers you can pull. Both are opt-in. Neither is wired in by default, because "your context" looks different for everyone.
+
+### Lever 1: Set a specific working directory for Claude
+
+Claude Code has a built-in memory system that's keyed by **working directory.** Anything in a `CLAUDE.md` at a given folder — plus whatever's in the auto-memory folder at `~/.claude/projects/<slugged-path>/memory/` — loads automatically when Claude runs *from* that folder.
+
+Right now, `telegram_daemon.py` calls `subprocess.run(...)` without specifying a `cwd`, so Claude inherits whatever directory `launchd` started the daemon in. That's usually this repo folder — probably not where the interesting context in your life lives.
+
+To point Claude at a directory that matters to you, add a constant near the other path constants in `telegram_daemon.py`:
+
+```python
+CLAUDE_CWD = Path.home() / "path" / "to" / "your" / "context"
+```
+
+Then pass it to the subprocess call inside `ask_claude`:
+
+```python
+result = await asyncio.to_thread(
+    subprocess.run,
+    args,
+    capture_output=True,
+    text=True,
+    timeout=CLAUDE_TIMEOUT_SEC,
+    cwd=str(CLAUDE_CWD),  # ← add this line
+)
+```
+
+Now every message spawns Claude in *that* folder, with *that* memory loaded.
+
+### Lever 2: Point Claude at your knowledge base via the system prompt
+
+If you keep notes somewhere — Obsidian, a folder of markdown, Notion exports, a git repo of your writing — Claude's built-in tools (`Read`, `Glob`, `Grep`) can walk them on demand. You just need to tell it where they live and when to look.
+
+Extend `TELEGRAM_SYSTEM_PROMPT` with a block like:
+
+```python
+"KNOWLEDGE BASE: My notes live at /absolute/path/to/your/notes. "
+"For substantive questions about my work, values, or topics "
+"I've written about, consult those notes before answering. "
+"(Optional: describe your retrieval order — e.g. 'check the "
+"index file first, then search by topic'.) "
+"Skip the notes for casual/logistical messages — lazy reads "
+"only when relevant. Keep replies short even with context loaded."
+```
+
+The "skip for casual messages" clause matters. Without it, Claude over-consults the knowledge base on every "what time is it" and burns tokens for nothing. The word *lazy* is doing real work there.
+
+### A word on privacy
+
+If you point Claude at real files, **Claude can read them.** Tool calls get logged in `logs/telegram_daemon.log` — which stays on your machine — but still, if your notes contain anything sensitive (journaling, private records, anything you wouldn't want an AI walking through), you probably want to:
+
+- Keep sensitive content outside whatever folder you set as `CLAUDE_CWD`
+- Tell Claude explicitly in the system prompt which paths are off-limits
+- Honor your own "don't read these" markers (e.g. a frontmatter field like `privacy: sealed` or a naming convention)
+
+The daemon has no opinions about this — you decide what Claude can see.
+
+---
+
+These two levers are the pattern. Adapt them to whatever memory system you already have (or don't). The daemon is a transport layer, not a context layer — anything you can express to Claude Code in your terminal, you can express through this daemon, including "here's my library, consult it."
+
 ## Security model
 
 - **Allowlist only** — only Telegram user IDs listed in `access.json` can interact with the bot. Everyone else gets silence.
